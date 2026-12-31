@@ -10,12 +10,13 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -24,6 +25,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma"}
 MAX_VIDEO_BYTES = 200_000_000
 MAX_VIDEO_COUNT = 10
+MIN_CAPTURE_YEAR = 1980  # Earlier dates are unset clocks, such as QuickTime's 1904 epoch.
 DEFAULT_MUSIC_DIRECTORY = Path("/Volumes/photo/picture/YouTube-Audio-Library")
 RESOLUTION_TIERS = (
     ("4K", 3840, 2160),
@@ -304,7 +306,116 @@ def date_group_name(day: date, mode: str) -> str:
     return day.strftime("%Y%m")
 
 
-def collect_media(directory: Path, output: Path, photos_only: bool = False) -> list[Path]:
+def exif_timestamp(path: Path) -> float | None:
+    """Read the EXIF capture time; times without an offset are local to this computer."""
+    with path.open("rb") as file:
+        # JPEG keeps EXIF in its header; other containers may store it anywhere.
+        data = file.read(262_144 if path.suffix.lower() in {".jpg", ".jpeg"} else -1)
+    marker = re.search(rb"(?:Exif\0\0|eXIf|EXIF.{4})(?=II\*\0|MM\0\*)", data, re.DOTALL)
+    if not marker:
+        return None
+    tiff = data[marker.end():]
+    order = "<" if tiff[:2] == b"II" else ">"
+
+    def entries(offset: int) -> dict[int, bytes]:
+        found = {}
+        for index in range(struct.unpack_from(order + "H", tiff, offset)[0]):
+            tag, kind, count = struct.unpack_from(order + "HHI", tiff, offset + 2 + index * 12)
+            position = offset + 10 + index * 12
+            if kind == 2:
+                start = position if count <= 4 else struct.unpack_from(order + "I", tiff, position)[0]
+                found[tag] = tiff[start:start + count].split(b"\0")[0].strip()
+            else:
+                found[tag] = tiff[position:position + 4]
+        return found
+
+    try:
+        main_tags = entries(struct.unpack_from(order + "I", tiff, 4)[0])
+        tags = entries(struct.unpack(order + "I", main_tags[0x8769])[0]) if 0x8769 in main_tags else {}
+        # DateTimeOriginal, DateTimeDigitized, then the file's DateTime.
+        for value, offset in ((tags.get(0x9003), tags.get(0x9011)), (tags.get(0x9004), tags.get(0x9012)),
+                              (main_tags.get(0x0132), tags.get(0x9010))):
+            try:
+                moment = datetime.strptime((value or b"").decode("ascii"), "%Y:%m:%d %H:%M:%S")
+                if moment.year < MIN_CAPTURE_YEAR:
+                    continue
+                zone = re.fullmatch(rb"([+-])(\d{2}):(\d{2})", offset or b"")
+                if zone:
+                    shift = timedelta(hours=int(zone[2]), minutes=int(zone[3]))
+                    moment = moment.replace(tzinfo=timezone(-shift if zone[1] == b"-" else shift))
+                subsecond = tags.get(0x9291, b"") if value == tags.get(0x9003) else b""
+                return moment.timestamp() + (float(b"0." + subsecond) if subsecond.isdigit() else 0)
+            except (ValueError, OverflowError):
+                continue
+    except struct.error:
+        pass
+    return None
+
+
+def video_timestamp(path: Path) -> tuple[float, str] | None:
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries",
+            "format_tags:stream=codec_type:stream_tags=creation_time", "-of", "json", str(path),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    info = json.loads(result.stdout)
+    streams = [stream for stream in info.get("streams", []) if stream.get("codec_type") == "video"]
+    if not streams:
+        raise ValueError("沒有視訊軌")
+    sources = [info.get("format", {}).get("tags", {})] + [stream.get("tags", {}) for stream in streams]
+    # Apple's tag keeps the original capture time when creation_time is rewritten on export.
+    for name in ("com.apple.quicktime.creationdate", "creation_time"):
+        for tags in sources:
+            try:
+                value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", tags.get(name, "").replace("Z", "+00:00"))
+                moment = datetime.fromisoformat(value)
+                if moment.year < MIN_CAPTURE_YEAR:
+                    continue
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                return moment.timestamp(), name
+            except (ValueError, OverflowError):
+                continue
+    return None
+
+
+def media_timestamp(path: Path) -> tuple[float, str]:
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        captured = video_timestamp(path)
+        if captured:
+            return captured
+    else:
+        taken = exif_timestamp(path)
+        if taken is not None:
+            return taken, "exif"
+    return path.stat().st_mtime, "mtime"
+
+
+def sort_by_time(media: list[Path]) -> list[Path]:
+    report(f"讀取 {len(media)} 個素材的拍攝時間...")
+
+    def stamp(path: Path) -> tuple[float, str, Path] | None:
+        try:
+            return (*media_timestamp(path), path)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            report(f"跳過素材：{path}（無法讀取：{error}）")
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        stamped = [item for item in executor.map(stamp, media) if item]
+    stamped.sort(key=lambda item: (item[0], str(item[2]).casefold()))
+    for timestamp, source, path in stamped:
+        LOGGER.info("排序：%s [%s] %s", datetime.fromtimestamp(timestamp).isoformat(" "), source, path)
+    fallback = sum(source == "mtime" for _, source, _ in stamped)
+    report(f"依時間排序：{len(stamped)} 個素材，其中 {fallback} 個沒有拍攝時間，改用檔案修改時間。")
+    return [path for _, _, path in stamped]
+
+
+def collect_media(
+    directory: Path, output: Path, photos_only: bool = False, all_videos: bool = False,
+) -> list[Path]:
     extensions = PHOTO_EXTENSIONS if photos_only else PHOTO_EXTENSIONS | VIDEO_EXTENSIONS
     candidates = sorted(
         (
@@ -317,7 +428,7 @@ def collect_media(directory: Path, output: Path, photos_only: bool = False) -> l
     video_count = sum(path.suffix.lower() in VIDEO_EXTENSIONS for path in candidates)
     media = []
     for path in candidates:
-        if path.suffix.lower() in VIDEO_EXTENSIONS:
+        if path.suffix.lower() in VIDEO_EXTENSIONS and not all_videos:
             reasons = []
             if video_count > MAX_VIDEO_COUNT:
                 reasons.append(f"目錄內有 {video_count} 部影片，超過 {MAX_VIDEO_COUNT} 部")
@@ -332,7 +443,9 @@ def collect_media(directory: Path, output: Path, photos_only: bool = False) -> l
     return media
 
 
-def collect_recursive_media(directory: Path, output: Path, music_path: Path | None) -> list[Path]:
+def collect_recursive_media(
+    directory: Path, output: Path, music_path: Path | None, all_videos: bool = False,
+) -> list[Path]:
     media = []
     for root, children, _ in os.walk(directory):
         folder = Path(root)
@@ -342,7 +455,7 @@ def collect_recursive_media(directory: Path, output: Path, music_path: Path | No
              and (folder / name).resolve() != music_path),
             key=str.casefold,
         )
-        media.extend(collect_media(folder, output))
+        media.extend(collect_media(folder, output, all_videos=all_videos))
     return sorted(media, key=lambda path: path.relative_to(directory).as_posix().casefold())
 
 
@@ -462,6 +575,9 @@ def execute() -> int:
 
   Render each immediate subdirectory into a separate video:
     %(prog)s /path/to/albums --output /path/to/output-directory
+
+  Merge every photo and video in all subdirectories by capture time:
+    %(prog)s /path/to/trip --recursive --sort time --all-videos
 """,
     )
     parser.add_argument("-h", "--help", action="help", help="顯示此說明訊息並結束")
@@ -472,6 +588,14 @@ def execute() -> int:
     parser.add_argument(
         "--recursive", action="store_true",
         help="遞迴收集指定目錄與所有子目錄素材，合併成單一影片，優先於 --date-group",
+    )
+    parser.add_argument(
+        "--sort", choices=("name", "time"), default="name",
+        help="素材順序：name 依檔名；time 照片與影片混合依拍攝時間，缺少時用檔案修改時間（預設：name）",
+    )
+    parser.add_argument(
+        "--all-videos", action="store_true",
+        help="保留所有影片，不套用 200 MB、video 開頭、超過 10 部的排除條件；按月／按週的日期目錄仍只收照片",
     )
     parser.add_argument(
         "--log-file", type=Path,
@@ -595,11 +719,11 @@ def execute() -> int:
         parser.error("--workers 與 --threads 必須為正整數")
 
     if args.recursive:
-        media = collect_recursive_media(directory, output, music_path)
+        media = collect_recursive_media(directory, output, music_path, args.all_videos)
         if not media:
             parser.error(f"no eligible photos or videos found recursively in {directory} after filtering")
         report(f"遞迴合併：{directory}，共 {len(media)} 個素材，輸出單一影片：{output}")
-        render_directory(media, output, args, started)
+        render_directory(sort_by_time(media) if args.sort == "time" else media, output, args, started)
         return 0
 
     if selected_date:
@@ -607,14 +731,14 @@ def execute() -> int:
         media = [photo for child in subdirectories for photo in collect_media(child, output, photos_only=True)]
         if not media:
             parser.error(f"{output_name} 的日期目錄內沒有支援的照片")
-        render_directory(media, output, args, started)
+        render_directory(sort_by_time(media) if args.sort == "time" else media, output, args, started)
         return 0
 
     if not subdirectories:
-        media = collect_media(directory, output)
+        media = collect_media(directory, output, all_videos=args.all_videos)
         if not media:
             parser.error(f"no eligible photos or videos found in {directory} after filtering")
-        render_directory(media, output, args, started)
+        render_directory(sort_by_time(media) if args.sort == "time" else media, output, args, started)
         return 0
 
     jobs = []
@@ -635,7 +759,7 @@ def execute() -> int:
             children.sort(key=lambda path: (directory_date(path.name) or directory_group_date(path.name, kind), path.name.casefold()))
             report(f"日期合併（{kind}）：{name}，共 {len(children)} 個日期目錄，只使用照片。")
         media = [item for child in children
-                 for item in collect_media(child, output, photos_only=kind != "directory")]
+                 for item in collect_media(child, output, photos_only=kind != "directory", all_videos=args.all_videos)]
         if media:
             jobs.append((label, media, output))
         else:
@@ -651,6 +775,8 @@ def execute() -> int:
     output_count = 0
     for index, (child, media, output) in enumerate(jobs, 1):
         report(f"\n[{index}/{len(jobs)}] 處理子目錄：{child}")
+        if args.sort == "time":
+            media = sort_by_time(media)
         photos, videos = render_directory(media, output, args, time.perf_counter())
         total_photos += photos
         total_videos += videos
