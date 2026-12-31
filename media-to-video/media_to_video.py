@@ -306,6 +306,15 @@ def date_group_name(day: date, mode: str) -> str:
     return day.strftime("%Y%m")
 
 
+def directory_output_name(directory: Path) -> str:
+    """Prefix non-date directories with the year when they sit inside a year directory."""
+    year, name = directory.parent.name, directory.name
+    if (re.fullmatch(r"(?:19|20)\d{2}", year) and not name.startswith(year)
+            and directory_group_date(name, "month") is None):
+        return f"{year}-{name}"
+    return name
+
+
 def exif_timestamp(path: Path) -> float | None:
     """Read the EXIF capture time; times without an offset are local to this computer."""
     with path.open("rb") as file:
@@ -669,7 +678,7 @@ def execute() -> int:
              and date_group_name(day, args.date_group) == group_name),
             key=lambda path: (directory_date(path.name) or directory_group_date(path.name, args.date_group), path.name.casefold()),
         )
-    output_name = date_group_name(selected_date, args.date_group) if selected_date else directory.name
+    output_name = date_group_name(selected_date, args.date_group) if selected_date else directory_output_name(directory)
     output = requested_output or Path(f"{output_name}.mp4").resolve()
     batch = bool(subdirectories) and not selected_date and not args.recursive
     if args.recursive and output.is_dir():
@@ -749,7 +758,8 @@ def execute() -> int:
         key = (args.date_group, date_group_name(day, args.date_group)) if day and args.date_group != "none" else ("directory", child.name)
         groups.setdefault(key, []).append(child)
     for (kind, name), children in groups.items():
-        output = output_directory / f"{name}.mp4"
+        output_name = name if kind != "directory" else directory_output_name(children[0])
+        output = output_directory / f"{output_name}.mp4"
         label = f"日期分組 {name}" if kind != "directory" else str(children[0])
         if output.is_file():
             report(f"跳過：{label}（輸出影片已存在：{output}）")
