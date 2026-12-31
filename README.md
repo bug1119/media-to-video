@@ -128,8 +128,8 @@ python3 media-to-video/media_to_video.py "/path/to/albums" \
 
 ```text
 2016/
-  other/          → 2016-other.mp4
-  智安中班/        → 2016-智安中班.mp4
+  other/          → 2016other.mp4
+  智安中班/        → 2016智安中班.mp4
   2016智安 中班/   → 2016智安 中班.mp4（已以年份開頭，不重複加）
   20160103/       → 201601.mp4（日期目錄不變）
 ```

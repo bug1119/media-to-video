@@ -311,7 +311,7 @@ def directory_output_name(directory: Path) -> str:
     year, name = directory.parent.name, directory.name
     if (re.fullmatch(r"(?:19|20)\d{2}", year) and not name.startswith(year)
             and directory_group_date(name, "month") is None):
-        return f"{year}-{name}"
+        return f"{year}{name}"
     return name
 
 
