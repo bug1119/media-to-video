@@ -26,6 +26,22 @@ python3 ~/git/media-to-video/copy_date_videos.py \
 
 例如 `picture/2021/clip.mov` → `videos/2021/clip.mov`；`picture/2021/trip/clip.mov` 不會被複製。
 
+### 找出重複的照片
+
+`find_duplicate_photos.py` 遞迴分析一或多個目錄，找出內容完全相同的照片，檔名不同也能找到。只分析，不移動或刪除任何檔案。
+
+```bash
+~/git/media-to-video/find_duplicate_photos.py /Volumes/photo/picture/2016 /Volumes/photo/picture/2018 \
+  --csv ~/Downloads/duplicates.csv
+```
+
+依序比對檔案大小、頭尾各 64 KB、完整內容（SHA-256），只完整讀取前兩步都相同的檔案。畫面顯示重複集中的目錄與多佔空間最大的 20 組（`--top 0` 顯示全部），`--csv` 輸出完整清單。
+
+- `--quick`：略過完整內容比對，適合先檢查大量檔案，結果為「疑似重複」。
+- `--include-videos`：一併分析影片。
+- 縮圖、重新壓縮、轉檔，或修改過 EXIF 的照片內容已不同，不會列為重複。
+- 忽略 0 bytes 檔案、隱藏檔、符號連結、硬連結與 Synology 的 `@eaDir` 縮圖。
+
 ### 只合併影片，依拍攝時間排序
 
 `videos_by_time.py` 遞迴搜尋指定目錄下所有層級的影片，以影片 metadata 的 `creation_time` 由舊到新排序，缺少有效拍攝時間時改用檔案修改時間。同時間依相對路徑排序；metadata 未提供時區時視為 UTC，排序清單顯示 UTC。
